@@ -8,11 +8,25 @@ use futures::StreamExt;
 use gloo_timers::future::TimeoutFuture;
 use tunnel_protocol::{
     body_chunks, decode, encode, is_compatible, validate_advertised_targets, AdvertiseError, Frame,
+    StreamErrKind, HEARTBEAT_REPLY, HEARTBEAT_REQUEST,
 };
+use worker::wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use worker::*;
 
-use crate::session_helpers::{capable_by_load, parse_bearer, sort_by_load, PoolSocket};
+use crate::route_group::{self, UNDELIVERED_HEADER};
+use crate::session_helpers::{capable_by_load, parse_bearer, readiness, sort_by_load, PoolSocket};
 use crate::{routing, store, token};
+
+#[wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
+extern "C" {
+    /// The Durable Object state's heartbeat clock, which `worker::State` does
+    /// not expose.
+    #[derive(Clone)]
+    type HeartbeatClock;
+
+    #[wasm_bindgen(method, js_name = getWebSocketAutoResponseTimestamp)]
+    fn last_heartbeat(this: &HeartbeatClock, ws: &web_sys::WebSocket) -> Option<js_sys::Date>;
+}
 
 /// Upstream head must arrive within this budget or the request fails with 504.
 const HEAD_TIMEOUT_MS: u32 = 30_000;
@@ -81,9 +95,10 @@ pub async fn route_connect(req: Request, ctx: RouteContext<()>) -> Result<Respon
 
 /// Public entrypoint for proxied end-user traffic.
 ///
-/// Resolves `(host, path)` to a route, then repackages the request as an internal
-/// DO request carrying the routing metadata in `X-Tunnel-*` headers plus the body,
-/// and returns the DO's streamed response. `404` when no route matches. A
+/// Resolves `(host, path)` to a route group, then repackages the request as an
+/// internal DO request carrying the routing metadata in `X-Tunnel-*` headers plus
+/// the body, and returns the streamed response of the DO that served it, see
+/// [`route_group::forward`]. `404` when no route matches. A
 /// non-WebSocket request to a path-mode bare slug (`/gradio`) is answered with
 /// `308` to `/gradio/` instead, see [`routing::bare_slug_redirect`].
 pub async fn route_public(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
@@ -97,10 +112,11 @@ pub async fn route_public(mut req: Request, ctx: RouteContext<()>) -> Result<Res
     };
 
     let db = ctx.env.d1("DB")?;
-    let Some(route) = store::find_route(&db, resolved.kind, &resolved.matcher).await? else {
+    let group = store::find_route_group(&db, resolved.kind, &resolved.matcher).await?;
+    if group.is_empty() {
         console_warn!("event=route_miss host={} path={}", host, url.path());
         return Response::error("no such tunnel", 404);
-    };
+    }
 
     // A public WebSocket upgrade is bridged separately by the DO; flag it so the
     // DO takes the `handle_ws` branch instead of the plain request path.
@@ -127,11 +143,6 @@ pub async fn route_public(mut req: Request, ctx: RouteContext<()>) -> Result<Res
         }
     }
 
-    let stub = ctx
-        .durable_object("TUNNEL")?
-        .id_from_name(&route.client_id)?
-        .get_stub()?;
-
     let method = req.method().to_string();
     let headers = req.headers().clone();
     // Strip any client-supplied routing headers before setting the server's own;
@@ -141,7 +152,6 @@ pub async fn route_public(mut req: Request, ctx: RouteContext<()>) -> Result<Res
     headers.delete("X-Tunnel-Path")?;
     headers.delete("X-Tunnel-Method")?;
     headers.delete("X-Tunnel-Upgrade")?;
-    headers.set("X-Tunnel-Target", &route.target)?;
     headers.set(
         "X-Tunnel-Path",
         &routing::with_query(&resolved.local_path, url.query()),
@@ -153,12 +163,17 @@ pub async fn route_public(mut req: Request, ctx: RouteContext<()>) -> Result<Res
     )?;
     let body = req.bytes().await.unwrap_or_default();
 
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(headers)
-        .with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
-    let do_req = Request::new_with_init("http://do/req", &init)?;
-    stub.fetch_with_request(do_req).await
+    let ns = ctx.durable_object("TUNNEL")?;
+    route_group::forward(&ns, group, |route| {
+        let headers = headers.clone();
+        headers.set("X-Tunnel-Target", &route.target)?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
+        Request::new_with_init("http://do/req", &init)
+    })
+    .await
 }
 
 /// One row of the DO's request log, as returned by the `/status` endpoint.
@@ -178,13 +193,41 @@ pub struct RespHeadInfo {
     pub headers: Vec<(String, String)>,
 }
 
+/// Why a stream ended before its target answered.
+struct StreamFailure {
+    msg: String,
+    /// The binary says it could not connect to the target.
+    dial_failed: bool,
+}
+
+impl StreamFailure {
+    fn disconnected() -> Self {
+        Self {
+            msg: "tunnel disconnected".to_string(),
+            dial_failed: false,
+        }
+    }
+}
+
+/// Resolves once a stream's target answered or failed.
+type Answer<T> = oneshot::Sender<std::result::Result<T, StreamFailure>>;
+
 /// Per-stream correlation state held while a request is in flight.
 struct Pending {
     /// Connection id of the control socket this stream was dispatched on;
     /// lets a socket's death fail exactly its own streams.
     conn: u64,
-    head: Option<oneshot::Sender<std::result::Result<RespHeadInfo, String>>>,
+    head: Option<Answer<RespHeadInfo>>,
     body: mpsc::UnboundedSender<std::result::Result<Vec<u8>, String>>,
+}
+
+/// The server half of a `WebSocketPair` handed to a public WebSocket caller.
+struct PublicSocket {
+    /// Connection id of the control socket carrying this stream.
+    conn: u64,
+    ws: WebSocket,
+    /// Present until the binary reports whether the target accepted the upgrade.
+    accepted: Option<Answer<()>>,
 }
 
 /// Why a request's first frame could not be handed to any control socket.
@@ -201,14 +244,13 @@ enum DispatchError {
 #[durable_object]
 pub struct TunnelSession {
     state: State,
+    heartbeat_clock: HeartbeatClock,
     next_stream: Rc<RefCell<u32>>,
     next_conn_seq: Rc<RefCell<u64>>,
     pending: Rc<RefCell<HashMap<u32, Pending>>>,
-    /// Public-facing WebSocket sockets, keyed by tunnel stream id, each paired
-    /// with the conn id of the control socket carrying it. Each entry is the
-    /// server half of a `WebSocketPair` we hand to a public WS caller; frames
-    /// arriving from the client over the control channel are routed back to it.
-    ws_streams: Rc<RefCell<HashMap<u32, (u64, WebSocket)>>>,
+    /// Keyed by tunnel stream id; frames arriving from the client over the
+    /// control channel are routed back to the public caller through it.
+    ws_streams: Rc<RefCell<HashMap<u32, PublicSocket>>>,
 }
 
 impl TunnelSession {
@@ -271,11 +313,15 @@ impl TunnelSession {
             .filter_map(|ws| {
                 let conn = self.conn_id_of(&ws)?;
                 let active_streams = pending.values().filter(|p| p.conn == conn).count()
-                    + ws_streams.values().filter(|(c, _)| *c == conn).count();
+                    + ws_streams.values().filter(|s| s.conn == conn).count();
                 Some(PoolSocket {
                     conn,
                     advertised: Self::advertised_targets_of(&ws, conn),
                     active_streams,
+                    last_heartbeat_ms: self
+                        .heartbeat_clock
+                        .last_heartbeat(ws.as_ref())
+                        .map(|at| at.get_time() as u64),
                     handle: ws,
                 })
             })
@@ -288,14 +334,17 @@ impl TunnelSession {
     /// it is sent the request never left the DO, so re-picking cannot replay
     /// work a client already started. Dispatch is a hard filter: a socket that
     /// did not advertise `target` is never tried, even when it is the only one.
+    /// `tried` holds the conn ids this request already failed to be served on.
     fn dispatch_head(
         &self,
         target: &str,
         head: &Frame,
-    ) -> std::result::Result<(u64, WebSocket), DispatchError> {
-        let pool = self.pool_sockets();
+        tried: &[u64],
+    ) -> std::result::Result<PoolSocket<WebSocket>, DispatchError> {
+        let mut pool = self.pool_sockets();
+        pool.retain(|s| !tried.contains(&s.conn));
         let pool_size = pool.len();
-        let capable = capable_by_load(pool, target);
+        let capable = capable_by_load(pool, target, Date::now().as_millis());
         // Every candidate below is evicted when its send fails, so falling out
         // of the loop leaves only the incapable sockets alive: the caller is
         // told the target is unreachable, not that the tunnel is offline.
@@ -306,7 +355,7 @@ impl TunnelSession {
         };
         for candidate in capable {
             if Self::send_frame(&candidate.handle, head).is_ok() {
-                return Ok((candidate.conn, candidate.handle));
+                return Ok(candidate);
             }
             // The runtime rejected the send, so the socket is already dead;
             // closing it forces its websocket_close cleanup to run now.
@@ -319,15 +368,29 @@ impl TunnelSession {
     /// request. Never written to the request log: the request never left the DO.
     fn dispatch_failure(err: DispatchError, target: &str) -> Result<Response> {
         match err {
-            DispatchError::PoolEmpty => Response::error("tunnel offline", 502),
+            DispatchError::PoolEmpty => Self::undelivered("tunnel offline"),
             DispatchError::NoCapableSocket => {
                 console_warn!(
                     "event=dispatch_failed reason=no_capable_socket target={}",
                     target
                 );
-                Response::error("no capable socket for target", 502)
+                Self::undelivered("no capable socket for target")
             }
         }
+    }
+
+    /// A 502 telling the Worker that the request reached no target.
+    fn undelivered(msg: &str) -> Result<Response> {
+        let resp = Response::error(msg, 502)?;
+        resp.headers().set(UNDELIVERED_HEADER, "1")?;
+        Ok(resp)
+    }
+
+    /// Whether `failure` proves the target never saw the request, making it safe
+    /// to send elsewhere. Binaries predating heartbeats report every local HTTP
+    /// failure as a failed dial, so their word is not proof.
+    fn is_undelivered(failure: &StreamFailure, socket: &PoolSocket<WebSocket>) -> bool {
+        failure.dial_failed && socket.last_heartbeat_ms.is_some()
     }
 
     /// Fail every stream carried by connection `conn`: pending HTTP requests
@@ -340,7 +403,7 @@ impl TunnelSession {
                 return true;
             }
             if let Some(tx) = p.head.take() {
-                let _ = tx.send(Err("tunnel disconnected".to_string()));
+                let _ = tx.send(Err(StreamFailure::disconnected()));
             }
             // A dropped body sender would end the response stream cleanly
             // and a caller mid-download would mistake the truncated body
@@ -350,11 +413,18 @@ impl TunnelSession {
                 .unbounded_send(Err("tunnel disconnected".to_string()));
             false
         });
-        self.ws_streams.borrow_mut().retain(|_, (c, public_ws)| {
-            if *c != conn {
+        self.ws_streams.borrow_mut().retain(|_, s| {
+            if s.conn != conn {
                 return true;
             }
-            let _ = public_ws.close(Some(1001u16), Some("tunnel disconnected"));
+            match s.accepted.take() {
+                Some(tx) => {
+                    let _ = tx.send(Err(StreamFailure::disconnected()));
+                }
+                None => {
+                    let _ = s.ws.close(Some(1001u16), Some("tunnel disconnected"));
+                }
+            }
             false
         });
     }
@@ -367,8 +437,17 @@ impl TunnelSession {
 
 impl DurableObject for TunnelSession {
     fn new(state: State, _env: Env) -> Self {
+        let raw: JsValue = state._inner().into();
+        let state = State::from(
+            raw.clone()
+                .unchecked_into::<worker_sys::DurableObjectState>(),
+        );
+        let heartbeat = WebSocketRequestResponsePair::new(HEARTBEAT_REQUEST, HEARTBEAT_REPLY)
+            .expect("heartbeat strings are within the runtime's auto-response limits");
+        state.set_websocket_auto_response(&heartbeat);
         Self {
             state,
+            heartbeat_clock: raw.unchecked_into(),
             next_stream: Rc::new(RefCell::new(0)),
             next_conn_seq: Rc::new(RefCell::new(0)),
             pending: Rc::new(RefCell::new(HashMap::new())),
@@ -390,6 +469,13 @@ impl DurableObject for TunnelSession {
             } else {
                 self.handle_req(req).await
             }
+        } else if path.ends_with("/readiness") {
+            let target = req.headers().get("X-Tunnel-Target")?.unwrap_or_default();
+            Response::from_json(&readiness(
+                self.pool_sockets(),
+                &target,
+                Date::now().as_millis(),
+            ))
         } else if path.ends_with("/connections") {
             self.handle_connections().await
         } else if path.ends_with("/status") {
@@ -547,97 +633,129 @@ impl TunnelSession {
         let body = req.bytes().await.unwrap_or_default();
         let has_body = !body.is_empty();
 
-        let stream = self.alloc_stream();
-        let head_frame = Frame::ReqHead {
-            stream,
-            target: target.clone(),
-            method: method.clone(),
-            path: path.clone(),
-            headers: fwd_headers,
-            has_body,
-        };
-        let (conn, ws) = match self.dispatch_head(&target, &head_frame) {
-            Ok(dispatched) => dispatched,
-            Err(err) => return Self::dispatch_failure(err, &target),
-        };
-
         let started = Date::now().as_millis() as i64;
-
-        let (head_tx, head_rx) = oneshot::channel();
-        let (body_tx, body_rx) = mpsc::unbounded();
-        self.pending.borrow_mut().insert(
-            stream,
-            Pending {
-                conn,
-                head: Some(head_tx),
-                body: body_tx,
-            },
-        );
-
-        let send_rest = || -> Result<()> {
-            for chunk in body_chunks(&body) {
-                Self::send_frame(
-                    &ws,
-                    &Frame::ReqBody {
-                        stream,
-                        data: chunk.to_vec(),
-                    },
-                )?;
-            }
-            Self::send_frame(&ws, &Frame::ReqEnd { stream })
-        };
-        if send_rest().is_err() {
-            // The head already reached this socket, so the client may be
-            // executing the request: fail fast instead of replaying elsewhere.
-            self.pending.borrow_mut().remove(&stream);
-            let _ = ws.close(Some(1011u16), Some("send failed"));
-            self.log_request(&method, &path, 502, started, &target);
-            return Response::error("tunnel disconnected", 502);
-        }
-
-        let head = futures::future::select(head_rx, TimeoutFuture::new(HEAD_TIMEOUT_MS)).await;
-        let result = match head {
-            Either::Left((Ok(Ok(h)), _)) => {
-                self.log_request(&method, &path, h.status, started, &target);
-                let headers = Headers::new();
-                for (k, v) in &h.headers {
-                    headers.set(k, v)?;
+        let mut tried = Vec::new();
+        let mut undelivered = None;
+        loop {
+            let stream = self.alloc_stream();
+            let head_frame = Frame::ReqHead {
+                stream,
+                target: target.clone(),
+                method: method.clone(),
+                path: path.clone(),
+                headers: fwd_headers.clone(),
+                has_body,
+            };
+            let socket = match (
+                self.dispatch_head(&target, &head_frame, &tried),
+                undelivered.take(),
+            ) {
+                (Ok(socket), _) => socket,
+                (Err(_), Some(msg)) => {
+                    self.log_request(&method, &path, 502, started, &target);
+                    return Self::undelivered(&format!("upstream error: {msg}"));
                 }
-                let body = body_rx.map(|chunk| chunk.map_err(Error::RustError));
-                // The client relays the upstream body and its Content-Encoding
-                // verbatim (reqwest has no decompression features), so the body is
-                // already encoded. Manual mode keeps the runtime from compressing
-                // it a second time; Automatic would double-encode and the browser
-                // would decode to still-compressed bytes.
-                Response::from_stream(body)?
-                    .with_status(h.status)
-                    .with_headers(headers)
-                    .with_encode_body(EncodeBody::Manual)
-            }
-            Either::Left((Ok(Err(msg)), _)) => {
-                self.log_request(&method, &path, 502, started, &target);
-                Response::error(format!("upstream error: {msg}"), 502)?
-            }
-            Either::Left((Err(_), _)) => {
-                self.log_request(&method, &path, 502, started, &target);
-                Response::error("tunnel closed", 502)?
-            }
-            Either::Right(_) => {
-                // Head budget exhausted: drop the correlation entry so a late
-                // RespHead is ignored, and surface a gateway timeout.
+                (Err(err), None) => return Self::dispatch_failure(err, &target),
+            };
+
+            let (head_tx, head_rx) = oneshot::channel();
+            let (body_tx, body_rx) = mpsc::unbounded();
+            self.pending.borrow_mut().insert(
+                stream,
+                Pending {
+                    conn: socket.conn,
+                    head: Some(head_tx),
+                    body: body_tx,
+                },
+            );
+
+            if Self::send_body(&socket.handle, stream, &body).is_err() {
+                // The head already reached this socket, so the client may be
+                // executing the request: fail fast instead of replaying elsewhere.
                 self.pending.borrow_mut().remove(&stream);
-                self.log_request(&method, &path, 504, started, &target);
-                Response::error("upstream timeout", 504)?
+                let _ = socket.handle.close(Some(1011u16), Some("send failed"));
+                self.log_request(&method, &path, 502, started, &target);
+                return Response::error("tunnel disconnected", 502);
             }
-        };
-        Ok(result)
+
+            let head = futures::future::select(head_rx, TimeoutFuture::new(HEAD_TIMEOUT_MS)).await;
+            return match head {
+                Either::Left((Ok(Ok(h)), _)) => {
+                    self.log_request(&method, &path, h.status, started, &target);
+                    Self::streamed_response(&h, body_rx)
+                }
+                Either::Left((Ok(Err(failure)), _)) if Self::is_undelivered(&failure, &socket) => {
+                    console_warn!(
+                        "event=target_unreachable conn={} target={}",
+                        socket.conn,
+                        target
+                    );
+                    tried.push(socket.conn);
+                    undelivered = Some(failure.msg);
+                    continue;
+                }
+                Either::Left((Ok(Err(failure)), _)) => {
+                    self.log_request(&method, &path, 502, started, &target);
+                    Response::error(format!("upstream error: {}", failure.msg), 502)
+                }
+                Either::Left((Err(_), _)) => {
+                    self.log_request(&method, &path, 502, started, &target);
+                    Response::error("tunnel closed", 502)
+                }
+                Either::Right(_) => {
+                    // Head budget exhausted: drop the correlation entry so a late
+                    // RespHead is ignored, and surface a gateway timeout.
+                    self.pending.borrow_mut().remove(&stream);
+                    self.log_request(&method, &path, 504, started, &target);
+                    Response::error("upstream timeout", 504)
+                }
+            };
+        }
+    }
+
+    /// Send everything of a request that follows its head.
+    fn send_body(ws: &WebSocket, stream: u32, body: &[u8]) -> Result<()> {
+        for chunk in body_chunks(body) {
+            Self::send_frame(
+                ws,
+                &Frame::ReqBody {
+                    stream,
+                    data: chunk.to_vec(),
+                },
+            )?;
+        }
+        Self::send_frame(ws, &Frame::ReqEnd { stream })
+    }
+
+    fn streamed_response(
+        head: &RespHeadInfo,
+        body_rx: mpsc::UnboundedReceiver<std::result::Result<Vec<u8>, String>>,
+    ) -> Result<Response> {
+        let headers = Headers::new();
+        for (k, v) in &head.headers {
+            // The Worker trusts this prefix, see `UNDELIVERED_HEADER`.
+            if !k.to_ascii_lowercase().starts_with("x-tunnel-") {
+                headers.set(k, v)?;
+            }
+        }
+        let body = body_rx.map(|chunk| chunk.map_err(Error::RustError));
+        // The client relays the upstream body and its Content-Encoding
+        // verbatim (reqwest has no decompression features), so the body is
+        // already encoded. Manual mode keeps the runtime from compressing
+        // it a second time; Automatic would double-encode and the browser
+        // would decode to still-compressed bytes.
+        Ok(Response::from_stream(body)?
+            .with_status(head.status)
+            .with_headers(headers)
+            .with_encode_body(EncodeBody::Manual))
     }
 
     /// Bridge a public WebSocket upgrade to the client over the control channel.
     ///
     /// Opens a second `WebSocketPair` toward the public caller, tells the client to
-    /// dial its local WS (`WsOpen`), and pumps public→client messages as `WsData`
-    /// until either side closes. Client→public messages are routed by `on_frame`.
+    /// dial its local WS (`WsOpen`), and once the target accepted, answers the
+    /// upgrade and pumps public→client messages as `WsData` until either side
+    /// closes. Client→public messages are routed by `on_frame`.
     async fn handle_ws(&self, req: Request) -> Result<Response> {
         let target = req.headers().get("X-Tunnel-Target")?.unwrap_or_default();
         let path = req
@@ -645,23 +763,64 @@ impl TunnelSession {
             .get("X-Tunnel-Path")?
             .unwrap_or_else(|| "/".to_string());
 
-        let stream = self.alloc_stream();
-        let open_frame = Frame::WsOpen {
-            stream,
-            target: target.clone(),
-            path,
-            headers: vec![],
-        };
-        let (conn, client_ws) = match self.dispatch_head(&target, &open_frame) {
-            Ok(dispatched) => dispatched,
-            Err(err) => return Self::dispatch_failure(err, &target),
-        };
+        let mut tried = Vec::new();
+        let mut undelivered = None;
+        let (stream, client_ws, client, server) = loop {
+            let stream = self.alloc_stream();
+            let open_frame = Frame::WsOpen {
+                stream,
+                target: target.clone(),
+                path: path.clone(),
+                headers: vec![],
+            };
+            let socket = match (
+                self.dispatch_head(&target, &open_frame, &tried),
+                undelivered.take(),
+            ) {
+                (Ok(socket), _) => socket,
+                (Err(_), Some(msg)) => {
+                    return Self::undelivered(&format!("upstream error: {msg}"));
+                }
+                (Err(err), None) => return Self::dispatch_failure(err, &target),
+            };
 
-        let WebSocketPair { client, server } = WebSocketPair::new()?;
-        server.accept()?;
-        self.ws_streams
-            .borrow_mut()
-            .insert(stream, (conn, server.clone()));
+            let WebSocketPair { client, server } = WebSocketPair::new()?;
+            server.accept()?;
+            let (accepted_tx, accepted_rx) = oneshot::channel();
+            self.ws_streams.borrow_mut().insert(
+                stream,
+                PublicSocket {
+                    conn: socket.conn,
+                    ws: server.clone(),
+                    accepted: Some(accepted_tx),
+                },
+            );
+
+            let accepted =
+                futures::future::select(accepted_rx, TimeoutFuture::new(HEAD_TIMEOUT_MS)).await;
+            match accepted {
+                Either::Left((Ok(Ok(())), _)) => break (stream, socket.handle, client, server),
+                Either::Left((Ok(Err(failure)), _)) if Self::is_undelivered(&failure, &socket) => {
+                    console_warn!(
+                        "event=target_unreachable conn={} target={}",
+                        socket.conn,
+                        target
+                    );
+                    tried.push(socket.conn);
+                    undelivered = Some(failure.msg);
+                }
+                Either::Left((Ok(Err(failure)), _)) => {
+                    return Response::error(format!("upstream error: {}", failure.msg), 502);
+                }
+                Either::Left((Err(_), _)) => return Response::error("tunnel closed", 502),
+                Either::Right(_) => {
+                    self.ws_streams.borrow_mut().remove(&stream);
+                    // The binary may still connect; tell it to hang up.
+                    let _ = Self::send_frame(&socket.handle, &Frame::Abort { stream });
+                    return Response::error("upstream timeout", 504);
+                }
+            }
+        };
 
         // Pump public → client. `spawn_local` because the DO fetch returns the
         // upgrade response immediately while the socket stays live.
@@ -815,18 +974,29 @@ impl TunnelSession {
                 self.pending.borrow_mut().remove(&stream);
                 // Dropping Pending drops body_tx, ending the response stream.
             }
-            Frame::StreamErr { stream, msg, .. } => {
+            Frame::StreamErr { stream, kind, msg } => {
+                let failure = |msg| StreamFailure {
+                    msg,
+                    dial_failed: kind == StreamErrKind::DialFailed,
+                };
                 if let Some(mut p) = self.pending.borrow_mut().remove(&stream) {
                     if let Some(tx) = p.head.take() {
-                        let _ = tx.send(Err(msg));
+                        let _ = tx.send(Err(failure(msg)));
                     } else {
                         // Head already streamed: surface the failure through
                         // the body so the response aborts instead of ending
                         // cleanly truncated.
                         let _ = p.body.unbounded_send(Err(msg));
                     }
-                } else if let Some((_, pub_ws)) = self.ws_streams.borrow_mut().remove(&stream) {
-                    let _ = pub_ws.close(Some(1011u16), Some("upstream error"));
+                } else if let Some(s) = self.ws_streams.borrow_mut().remove(&stream) {
+                    match s.accepted {
+                        Some(tx) => {
+                            let _ = tx.send(Err(failure(msg)));
+                        }
+                        None => {
+                            let _ = s.ws.close(Some(1011u16), Some("upstream error"));
+                        }
+                    }
                 }
             }
             Frame::WsData {
@@ -836,11 +1006,7 @@ impl TunnelSession {
             } => {
                 // Clone the socket out under a short borrow; do not hold the
                 // RefCell borrow across the (synchronous) send.
-                let pub_ws = self
-                    .ws_streams
-                    .borrow()
-                    .get(&stream)
-                    .map(|(_, ws)| ws.clone());
+                let pub_ws = self.ws_streams.borrow().get(&stream).map(|s| s.ws.clone());
                 if let Some(pub_ws) = pub_ws {
                     if binary {
                         let _ = pub_ws.send_with_bytes(data);
@@ -855,13 +1021,17 @@ impl TunnelSession {
                 reason,
             } => {
                 let pub_ws = self.ws_streams.borrow_mut().remove(&stream);
-                if let Some((_, pub_ws)) = pub_ws {
-                    let _ = pub_ws.close(Some(code), Some(reason.as_str()));
+                if let Some(s) = pub_ws {
+                    let _ = s.ws.close(Some(code), Some(reason.as_str()));
                 }
             }
-            // The public socket is accepted the moment we create it, so the
-            // client's WsAccept is informational for now.
-            Frame::WsAccept { .. } => {}
+            Frame::WsAccept { stream, .. } => {
+                if let Some(s) = self.ws_streams.borrow_mut().get_mut(&stream) {
+                    if let Some(tx) = s.accepted.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+            }
             // Hello/HelloAck/etc. handled elsewhere.
             _ => {}
         }

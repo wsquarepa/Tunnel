@@ -1,14 +1,18 @@
 use anyhow::{anyhow, Result};
 use futures::{SinkExt, StreamExt};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
-use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use tokio::time::{interval, interval_at, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::Instrument;
-use tunnel_protocol::{decode, encode, Frame, StreamErrKind, PROTO_VERSION};
+use tunnel_protocol::{
+    decode, encode, Frame, StreamErrKind, HEARTBEAT_INTERVAL, HEARTBEAT_REPLY, HEARTBEAT_REQUEST,
+    PROTO_VERSION,
+};
 
 use crate::config::Config;
 use crate::dial;
@@ -109,11 +113,18 @@ pub async fn run(
     // verdict belongs to the reader loop, which aborts this task.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Frame>();
     let writer_tracker = tracker.clone();
+    // A Worker predating heartbeats never answers them, and each one would wake
+    // its Durable Object, so only the first is sent until a reply arrives.
+    let heartbeat_answered = Arc::new(AtomicBool::new(false));
+    let writer_heartbeat_answered = heartbeat_answered.clone();
     let writer = tokio::spawn(
         async move {
             let mut keepalive =
                 interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
             keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut heartbeat = interval(HEARTBEAT_INTERVAL);
+            heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut first_heartbeat = true;
             loop {
                 tokio::select! {
                     frame = out_rx.recv() => {
@@ -132,6 +143,15 @@ pub async fn run(
                             "send"
                         );
                         if sink.send(Message::Binary(bytes)).await.is_err() {
+                            return WriterExit::SendFailed;
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        if !first_heartbeat && !writer_heartbeat_answered.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        first_heartbeat = false;
+                        if sink.send(Message::Text(HEARTBEAT_REQUEST.into())).await.is_err() {
                             return WriterExit::SendFailed;
                         }
                     }
@@ -235,7 +255,13 @@ pub async fn run(
                         tracing::debug!("pong received");
                         continue;
                     }
-                    Message::Ping(_) | Message::Text(_) | Message::Frame(_) => continue,
+                    Message::Text(text) => {
+                        if text == HEARTBEAT_REPLY {
+                            heartbeat_answered.store(true, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    Message::Ping(_) | Message::Frame(_) => continue,
                 };
                 let frame = match decode(&bytes) {
                     Ok(f) => f,

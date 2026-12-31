@@ -1,5 +1,6 @@
 mod admin;
 pub mod auth;
+mod route_group;
 pub mod routing;
 mod session;
 pub mod session_helpers;

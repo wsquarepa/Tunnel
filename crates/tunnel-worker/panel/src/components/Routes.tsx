@@ -59,7 +59,7 @@ export function Routes({ changeTick }: RoutesProps) {
     <section class="sec">
       <h2># routes</h2>
       <form class="form sec-form" onSubmit={create}>
-        <Field label="Client" hint="the agent that will serve this route">
+        <Field label="Client" hint="serves this route; clients sharing a matcher share its traffic">
           <select
             class="inp"
             value={clientId}

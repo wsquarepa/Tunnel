@@ -6,6 +6,7 @@ mod codec;
 mod frame;
 
 use std::fmt;
+use std::time::Duration;
 
 pub use frame::{Frame, StreamErrKind};
 
@@ -13,6 +14,18 @@ pub use codec::{body_chunks, decode, encode, CodecError, INITIAL_CREDIT_WINDOW, 
 
 /// Current protocol version, sent in the handshake `Frame::Hello`.
 pub const PROTO_VERSION: u16 = 1;
+
+/// Text message a client sends every [`HEARTBEAT_INTERVAL`]. The Durable Object
+/// registers it as a runtime auto-response, which matches the exact string,
+/// answers with [`HEARTBEAT_REPLY`] without waking a hibernated object, and
+/// records when each socket was last heard from. Protocol-level pings are
+/// invisible to the object, so they cannot serve this purpose.
+pub const HEARTBEAT_REQUEST: &str = "tunnel-heartbeat";
+
+/// Answer to [`HEARTBEAT_REQUEST`].
+pub const HEARTBEAT_REPLY: &str = "tunnel-heartbeat-ack";
+
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Most target names one `Frame::Hello` may advertise. Together with
 /// [`MAX_TARGET_NAME_BYTES`] this bounds the advertised set so it fits the

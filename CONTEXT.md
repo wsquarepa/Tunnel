@@ -18,6 +18,16 @@ _Avoid_: Connection, conn, link
 All live control sockets attached to one client.
 _Avoid_: Cluster, group
 
+### Routes
+
+**Route**:
+One client's registration to serve a matcher (a path slug or a subdomain label) from one of its targets. A client holds at most one route per matcher.
+_Avoid_: Mapping, rule
+
+**Route group**:
+All routes of enabled clients that share one kind and matcher. Requests are spread across the group and fail over within it.
+_Avoid_: Pool (that is one client's sockets), cluster, upstream group
+
 ### Targets and dispatch
 
 **Target**:
@@ -31,6 +41,14 @@ _Avoid_: Capabilities, served targets
 **Capable socket**:
 A live control socket whose advertised targets contain the requested target. A target with no capable socket is unreachable even when the pool is non-empty.
 _Avoid_: Eligible socket, matching socket
+
+**Silent socket**:
+A control socket whose binary used to send heartbeats and has stopped. It is dispatched to only when no other capable socket is left.
+_Avoid_: Stale socket, dead socket
+
+**Undelivered request**:
+A request that provably reached no target, the only kind that is ever sent to a second socket or client.
+_Avoid_: Failed request, retryable request
 
 **Effective targets**:
 The subset of a binary's configured targets it both advertises and serves in one run; the whole config when no subset is given.
