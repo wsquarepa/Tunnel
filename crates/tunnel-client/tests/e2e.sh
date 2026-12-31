@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # KEYSTONE end-to-end test: HTTP + SSE + WebSocket + two-client pool +
-# heterogeneous pool through the full stack
+# heterogeneous pool + route group across separate tokens through the full stack
 # (dummy origin <- tunnel-client <- wrangler dev --local worker <- curl/node).
 set -euo pipefail
 
@@ -18,6 +18,8 @@ CLOG=/tmp/e2e_client.log
 log() { echo "[e2e] $*"; }
 
 cleanup() {
+    kill -CONT "${GROUP_B_PID:-}" 2>/dev/null || true
+    kill "${GROUP_A_PID:-}" "${GROUP_B_PID:-}" 2>/dev/null || true
     kill "${CLIENT_PID:-}" "${CLIENT2_PID:-}" "${CLIENT_A_PID:-}" "${CLIENT_B_PID:-}" \
          "${WRANGLER_PID:-}" "${ORIGIN_PID:-}" "${ORIGIN2_PID:-}" 2>/dev/null || true
 }
@@ -41,7 +43,7 @@ curl -s -o /dev/null -d probe "http://127.0.0.1:$ORIGIN_PORT/echo" \
 log "STAGE worker: writing .dev.vars and applying D1 migration"
 printf 'ADMIN_SECRET = "test"\n' >"$ROOT/crates/tunnel-worker/.dev.vars"
 # Start from a clean local persistence so provisioning is deterministic across
-# reruns (otherwise the UNIQUE(kind,matcher) route from a prior run collides).
+# reruns (otherwise the UNIQUE(kind,matcher,client_id) route from a prior run collides).
 rm -rf "$ROOT/crates/tunnel-worker/.wrangler/state/v3/d1" \
        "$ROOT/crates/tunnel-worker/.wrangler/state/v3/do"
 ( cd "$ROOT/crates/tunnel-worker" && npx wrangler d1 migrations apply tunnel --local ) \
@@ -380,6 +382,115 @@ if [ "$NC_CODE" = "502" ] && [ "$NC_BODY" = "no capable socket for target" ] \
 else
     log "  no capable socket FAIL (code '$NC_CODE', body '$NC_BODY', /$TARGET_A '$WHO_A')"; fail=1
 fi
+
+# --- Stage 8: route group (two clients, separate tokens, one matcher) -------
+# The two clients use different target names, so a request carrying the wrong
+# client's target fails instead of passing by luck.
+GROUP_SLUG=shared
+GROUP_HITS=12
+CFG_GA=/tmp/tunnel_e2e_ga.toml
+CFG_GB=/tmp/tunnel_e2e_gb.toml
+GALOG=/tmp/e2e_client_ga.log
+GBLOG=/tmp/e2e_client_gb.log
+GROUP_URL="$BASE/$GROUP_SLUG"
+
+create_client() { curl -s "$BASE/admin/clients" "${auth[@]}" -d "{\"name\":\"$1\"}"; }
+# Prints the response body, then the status code on its own line.
+create_group_route() {
+    curl -s -w '\n%{http_code}' "$BASE/admin/routes" "${auth[@]}" \
+        -d "{\"client_id\":\"$1\",\"kind\":\"path\",\"matcher\":\"$GROUP_SLUG\",\"target\":\"$2\"}"
+}
+write_group_config() {
+    printf 'worker_url = "ws://127.0.0.1:%s"\ntoken = "%s"\n[targets]\n%s = "127.0.0.1:%s"\n' \
+        "$PORT" "$2" "$3" "$4" >"$1"
+}
+wait_sockets() {
+    local n=""
+    for _ in $(seq 1 30); do
+        n=$(curl -s "$BASE/admin/clients/$1/status" "${auth[@]}" | jq '.sockets | map(select(.targets != [])) | length')
+        [ "$n" = "$2" ] && return 0
+        sleep 1
+    done
+    log "FAIL client $1 has $n sockets, want $2"; cat "$GALOG" "$GBLOG"; exit 1
+}
+# Distinct answers of $GROUP_HITS sequential requests, space separated.
+who_serves() {
+    for _ in $(seq 1 "$GROUP_HITS"); do curl -s -m 5 "$GROUP_URL/whoami"; echo; done \
+        | sort -u | paste -sd' '
+}
+expect() {
+    if [ "$2" = "$3" ]; then log "  $1 PASS ($2)"; else log "  $1 FAIL (got '$2', want '$3')"; fail=1; fi
+}
+group_ws() {
+    node -e '
+const ws = new WebSocket(process.argv[1]);
+const done = (msg) => { console.log(msg); process.exit(0); };
+ws.onopen = () => ws.send("ping");
+ws.onmessage = (e) => done(String(e.data));
+ws.onerror = () => done("wserror");
+setTimeout(() => done("timeout"), 10000);
+' "ws://127.0.0.1:$PORT/$GROUP_SLUG/ws"
+}
+
+log "STAGE group: two clients with separate tokens on /$GROUP_SLUG"
+kill "$CLIENT_A_PID" 2>/dev/null || true
+GA=$(create_client group-a); GA_ID=$(echo "$GA" | jq -r .id)
+GB=$(create_client group-b); GB_ID=$(echo "$GB" | jq -r .id)
+expect "first route" "$(create_group_route "$GA_ID" app_a | tail -n1)" 200
+expect "same matcher, second client" "$(create_group_route "$GB_ID" app_b | tail -n1)" 200
+expect "same matcher, same client" "$(create_group_route "$GB_ID" app_b | tail -n1)" 409
+write_group_config "$CFG_GA" "$(echo "$GA" | jq -r .token)" app_a "$ORIGIN_PORT"
+write_group_config "$CFG_GB" "$(echo "$GB" | jq -r .token)" app_b "$ORIGIN2_PORT"
+
+start_group_b() {
+    cargo run -q -p tunnel-client -- --config "$CFG_GB" >"$GBLOG" 2>&1 &
+    GROUP_B_PID=$!
+    wait_sockets "$GB_ID" 1
+}
+cargo run -q -p tunnel-client -- --config "$CFG_GA" >"$GALOG" 2>&1 &
+GROUP_A_PID=$!
+wait_sockets "$GA_ID" 1
+expect "offline client is skipped" "$(who_serves)" "origin-a"
+start_group_b
+
+log "ASSERT group balancing"
+expect "idle group spreads" "$(who_serves)" "origin-a origin-b"
+curl -s "$GROUP_URL/slow" >/tmp/e2e_group_a.out &
+SLOW_A=$!
+sleep 1
+curl -s "$GROUP_URL/slow" >/tmp/e2e_group_b.out &
+SLOW_B=$!
+wait "$SLOW_A" "$SLOW_B" || true
+expect "concurrent requests split" \
+    "$(for f in a b; do cat "/tmp/e2e_group_$f.out"; echo; done | sort | paste -sd' ')" \
+    "slow:origin-a slow:origin-b"
+
+log "ASSERT failover when server B vanishes without closing its socket"
+kill -STOP "$GROUP_B_PID"
+sleep 27  # just over the 25s after which a socket counts as silent
+expect "silent server is avoided" "$(who_serves)" "origin-a"
+wait_sockets "$GB_ID" 1  # still open, so silence is what diverted the traffic
+kill -CONT "$GROUP_B_PID"
+sleep 11  # one heartbeat interval
+expect "resumed server rejoins" "$(who_serves)" "origin-a origin-b"
+
+log "ASSERT failover when app B is down but its tunnel is up"
+kill "$ORIGIN2_PID"; wait "$ORIGIN2_PID" 2>/dev/null || true
+expect "refused HTTP reroutes" "$(who_serves)" "origin-a"
+POSTS=$(for _ in $(seq 1 "$GROUP_HITS"); do curl -s -d payload "$GROUP_URL/echo"; echo; done | sort -u)
+expect "refused POST keeps its body" "$POSTS" "payload"
+WSS=$(for _ in 1 2 3 4 5 6; do group_ws; done | sort -u)
+expect "refused WebSocket reroutes" "$WSS" "echo:ping"
+
+log "ASSERT failover when server B disconnects"
+kill "$GROUP_B_PID" 2>/dev/null || true
+wait_sockets "$GB_ID" 0
+expect "disconnected server is avoided" "$(who_serves)" "origin-a"
+
+log "ASSERT the whole group offline"
+kill "$GROUP_A_PID" 2>/dev/null || true
+wait_sockets "$GA_ID" 0
+expect "all offline" "$(curl -s -w ' %{http_code}' "$GROUP_URL/whoami")" "tunnel offline 502"
 
 if [ "$fail" != "0" ]; then
     log "E2E FAILED"

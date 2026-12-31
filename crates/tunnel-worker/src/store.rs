@@ -96,15 +96,19 @@ pub async fn list_routes(db: &D1Database) -> Result<Vec<RouteRow>> {
     res.results::<RouteRow>()
 }
 
-pub async fn find_route(db: &D1Database, kind: &str, matcher: &str) -> Result<Option<RouteRow>> {
+/// The route group for `(kind, matcher)`: one route per enabled client that
+/// registered it, oldest first. Empty when no such route exists.
+pub async fn find_route_group(db: &D1Database, kind: &str, matcher: &str) -> Result<Vec<RouteRow>> {
     db.prepare(
         "SELECT routes.id, routes.client_id, routes.kind, routes.matcher, routes.target, routes.strip_prefix, routes.created_at \
          FROM routes JOIN clients ON routes.client_id = clients.id \
-         WHERE routes.kind = ?1 AND routes.matcher = ?2 AND clients.disabled = 0",
+         WHERE routes.kind = ?1 AND routes.matcher = ?2 AND clients.disabled = 0 \
+         ORDER BY routes.created_at, routes.id",
     )
         .bind(&[kind.into(), matcher.into()])?
-        .first::<RouteRow>(None)
-        .await
+        .all()
+        .await?
+        .results::<RouteRow>()
 }
 
 pub async fn delete_route(db: &D1Database, id: &str) -> Result<()> {

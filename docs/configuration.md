@@ -47,6 +47,10 @@ to change it.
   `jupyter` target, with the app served at root. It needs a wildcard DNS record, and
   `*.workers.dev` does **not** support wildcards.
 
+Several clients can serve the same path or subdomain. Add one route per client with the same
+kind and matcher, and requests are balanced between them and rerouted when one goes offline.
+See [route groups](architecture.md#route-groups).
+
 ## Admin panel
 
 Single-secret login (the `ADMIN_SECRET` Worker secret). From the panel you can:

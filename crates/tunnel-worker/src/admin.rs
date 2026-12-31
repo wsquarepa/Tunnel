@@ -199,7 +199,15 @@ pub async fn handle(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
                 return Response::error("matcher is reserved", 400);
             }
             let row = store::RouteRow {
-                id: token::sha256_hex(&format!("rt{}{}", now_secs(), body.matcher))[..26]
+                // Every column of the UNIQUE constraint feeds the id, so routes
+                // created within one second only collide when they are duplicates.
+                id: token::sha256_hex(&format!(
+                    "rt{}/{}/{}/{}",
+                    now_secs(),
+                    body.client_id,
+                    body.kind,
+                    body.matcher
+                ))[..26]
                     .to_string(),
                 client_id: body.client_id,
                 kind: body.kind,
@@ -210,11 +218,11 @@ pub async fn handle(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
             };
             match store::insert_route(&db, &row).await {
                 Ok(()) => Response::from_json(&row),
-                // D1 surfaces the SQLite `UNIQUE(kind,matcher)` violation as an error
+                // D1 surfaces the SQLite `UNIQUE(kind,matcher,client_id)` violation as an error
                 // whose text contains "UNIQUE"; map it to a clean 409 rather than
                 // letting the raw D1Error (with a JS stack trace) reach the client.
                 Err(e) if e.to_string().contains("UNIQUE") => {
-                    Response::error("a route with this matcher already exists", 409)
+                    Response::error("this client already has a route with this matcher", 409)
                 }
                 Err(_) => Response::error("failed to create route", 500),
             }

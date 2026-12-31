@@ -100,7 +100,7 @@ is4xx "$c" && ok "E9 route bad-json -> $c" || bad "E9 route bad-json -> $c (want
 c="$(code "${auth[@]}" -X POST "$WORKER_URL/admin/routes" -d '{"kind":"path"}')"
 is4xx "$c" && ok "E9 route missing-fields -> $c" || bad "E9 route missing-fields -> $c (want 4xx)"
 
-# E7: duplicate (kind,matcher) -> clean 4xx, and the body must not leak a D1 stack trace.
+# E7: duplicate (kind,matcher) for one client -> clean 4xx, and the body must not leak a D1 stack trace.
 r1="$(curl -s "${auth[@]}" -X POST "$WORKER_URL/admin/routes" \
     -d "{\"client_id\":\"$cid\",\"kind\":\"path\",\"matcher\":\"$TAG\",\"target\":\"demo\"}")"
 rid="$(echo "$r1" | jq -r '.id')"; CREATED_ROUTES+=("$rid")

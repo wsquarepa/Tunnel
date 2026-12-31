@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 pub enum StreamErrKind {
     /// The requested target name is not in the client's local allowlist.
     UnknownTarget,
-    /// The client could not connect to the local target's port.
+    /// The client could not connect to the local target's port, so the target
+    /// never saw the request and the edge may send it elsewhere.
     DialFailed,
-    /// The local target returned a transport-level error mid-stream.
+    /// The exchange failed after connecting; the target may have acted on it.
     LocalError,
 }
 

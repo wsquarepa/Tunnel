@@ -78,7 +78,11 @@ pub async fn handle(
             );
             let _ = out.send(Frame::StreamErr {
                 stream,
-                kind: StreamErrKind::DialFailed,
+                kind: if e.is_connect() {
+                    StreamErrKind::DialFailed
+                } else {
+                    StreamErrKind::LocalError
+                },
                 msg: e.to_string(),
             });
             return;
@@ -140,4 +144,36 @@ pub async fn handle(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "stream end"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn failure_kind(addr: String) -> StreamErrKind {
+        let (body_tx, body_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        body_tx.send(Frame::ReqEnd { stream: 1 }).unwrap();
+        handle(1, "POST".into(), "/".into(), vec![], body_rx, addr, out_tx).await;
+        match out_rx.recv().await {
+            Some(Frame::StreamErr { kind, .. }) => kind,
+            other => panic!("expected StreamErr, got {other:?}"),
+        }
+    }
+
+    /// The edge replays a request on `DialFailed`, so a target that may have
+    /// already acted on it must never be reported that way.
+    #[tokio::test]
+    async fn only_a_failed_connect_is_reported_as_dial_failed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accept_then_hang_up = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+        });
+        assert_eq!(failure_kind(addr.clone()).await, StreamErrKind::LocalError);
+        accept_then_hang_up.await.unwrap();
+
+        assert_eq!(failure_kind(addr).await, StreamErrKind::DialFailed);
+    }
 }

@@ -29,7 +29,9 @@
 - Per-route authentication.
 - Full request/response body capture and replay.
 - Strict single-connection / takeover mode. As of now, connections always pool.
-- Automatic retry of failed requests across pool connections.
+- Automatic retry of a request that may already have reached an app. Only undelivered requests
+  fail over, see [failover](architecture.md#failover).
+- Session affinity between servers sharing a route.
 
 ## Acceptable use
 

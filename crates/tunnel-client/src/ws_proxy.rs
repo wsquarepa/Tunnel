@@ -1,7 +1,7 @@
 use futures::{SinkExt, StreamExt};
 use std::time::Instant;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tunnel_protocol::{Frame, StreamErrKind};
 
 use crate::conn::Outbound;
@@ -33,7 +33,13 @@ pub async fn handle(
             tracing::debug!(addr = %addr, error = %e, "local ws dial failed");
             let _ = out.send(Frame::StreamErr {
                 stream,
-                kind: StreamErrKind::DialFailed,
+                // Anything but an I/O error means the target answered the
+                // upgrade and refused it.
+                kind: if matches!(e, WsError::Io(_)) {
+                    StreamErrKind::DialFailed
+                } else {
+                    StreamErrKind::LocalError
+                },
                 msg: e.to_string(),
             });
             return;
